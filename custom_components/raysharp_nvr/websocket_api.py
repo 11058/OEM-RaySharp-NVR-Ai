@@ -1041,8 +1041,8 @@ async def ws_ptz_presets(hass: HomeAssistant, connection, msg: dict) -> None:
         vol.Required("type"): f"{DOMAIN}/ptz_preset",
         vol.Required("camera"): str,
         vol.Required("no"): vol.All(int, vol.Range(min=1, max=255)),
-        vol.Required("op"): vol.In(["call", "save", "rename", "clear"]),
-        vol.Optional("name", default=""): vol.All(str, vol.Length(max=32)),
+        vol.Required("op"): vol.In(["call", "save", "rename", "clear", "forget"]),
+        vol.Optional("name", default=""): vol.All(str, vol.Length(max=31)),
     }
 )
 @websocket_api.async_response

@@ -780,8 +780,19 @@ async def _async_handle_ptz_control(hass: HomeAssistant, call: ServiceCall) -> N
         payload["preset_point_no"] = preset_num  # the NVR's own field name
 
     try:
+        presets = {
+            "Ptz_Cmd_CallPreset": "call", "Ptz_Cmd_GotoPreset": "call",
+            "Ptz_Cmd_AddPreset": "save", "Ptz_Cmd_SetPreset": "save",
+            "Ptz_Cmd_ClearPreset": "clear",
+        }
+        if command in presets:
+            if preset_num is None:
+                raise RaySharpNVRConnectionError("Укажите номер точки PTZ")
+            if state == PTZ_STATE_START:
+                await coordinator.async_preset(channel_num, presets[command], preset_num, speed=speed)
+            return
         await coordinator.client.async_api_call(API_PTZ_CONTROL, payload)
-        if state == "Stop" or command == "Ptz_Cmd_CallPreset":
+        if state == "Stop":
             coordinator.note_ptz(channel_num)
         _LOGGER.debug(
             "PTZ control sent: channel=%s cmd=%s speed=%s state=%s",
@@ -1366,6 +1377,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     coordinator = RaySharpNVRCoordinator(hass, client, entry)
     await coordinator.async_config_entry_first_refresh()
+    await coordinator.async_load_preset_cache()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 

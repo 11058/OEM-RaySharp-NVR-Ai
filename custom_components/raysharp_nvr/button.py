@@ -76,6 +76,7 @@ async def async_setup_entry(
 
     coordinator.preset_listeners.append(_add)
     for ch in coordinator.ptz_channels():
+        _add(ch)
         try:
             await coordinator.async_refresh_presets(ch)
         except Exception as err:  # noqa: BLE001 - e.g. no PTZ right for this account yet
@@ -109,7 +110,7 @@ class RaySharpPresetButton(ButtonEntity):
     @property
     def available(self) -> bool:
         p = self._preset()
-        return bool(p and p["set"])
+        return bool(p and p["set"] and not p.get("stale"))
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

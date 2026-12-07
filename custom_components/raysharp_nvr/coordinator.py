@@ -13,6 +13,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.storage import Store
+
+from .preset_cache import read_preset_slots, reconcile_presets
 
 from .api_client import (
     RaySharpNVRApiError,
@@ -270,6 +273,9 @@ class RaySharpNVRCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.channel_abilities: dict[int, list[str]] = {}
         # PTZ presets per channel: [{"no": 1, "name": "На ворота", "set": True}, ...]
         self.ptz_presets: dict[int, list[dict[str, Any]]] = {}
+        self._preset_store = Store(hass, 1, f"{DOMAIN}.presets_{entry.entry_id}")
+        self._preset_saved: dict[int, list[dict[str, Any]]] = {}
+        self._preset_lock = asyncio.Lock()
         self.preset_listeners: list = []
         self._ptz_home: dict[int, dict[str, Any]] = {}  # what we set, when PTZ/Get does not say
         self._ec_errors = 0
@@ -658,23 +664,55 @@ class RaySharpNVRCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await asyncio.sleep(3600)
 
     def ptz_channels(self) -> list[int]:
-        return sorted(n for n, ab in self.channel_abilities.items() if any("ptz" in a.lower() for a in ab))
+        return sorted(set(self._preset_saved) | {n for n, ab in self.channel_abilities.items() if any("ptz" in a.lower() for a in ab)})
 
-    async def async_refresh_presets(self, channel: int) -> list[dict[str, Any]]:
-        """The camera's PTZ presets as the NVR keeps them (PTZ/Get)."""
+    async def async_load_preset_cache(self) -> None:
+        """Load metadata before creating entities; positions remain in the camera."""
+        data = await self._preset_store.async_load() or {}
+        for channel, saved in data.get("channels", {}).items():
+            try:
+                ch = int(channel)
+                current, known = reconcile_presets(None, saved)
+                if known:
+                    self._preset_saved[ch] = known
+                    self.ptz_presets[ch] = current
+            except (ValueError, TypeError):
+                _LOGGER.warning("Ignoring invalid PTZ preset cache for channel %s", channel)
+
+    async def _async_read_preset_slots(self, channel: int) -> list[dict[str, Any]]:
         from .const import API_PTZ_GET  # noqa: PLC0415
 
         resp = await self.client.async_api_call(API_PTZ_GET, {"channel": f"CH{channel}"})
-        data = self._extract_data(resp) or {}
-        out = []
-        for i, p in enumerate(data.get("preset_point_obj") or []):
-            if not isinstance(p, dict):
-                continue
-            out.append({"no": i + 1, "name": str(p.get("name") or "").strip(), "set": bool(p.get("add"))})
+        data = self._extract_data(resp)
+        if not isinstance(data, dict) or data.get("channel", f"CH{channel}") != f"CH{channel}":
+            raise ValueError("Регистратор не вернул данные запрошенного канала PTZ")
+        return read_preset_slots(data)
+
+    async def _async_update_presets(
+        self, channel: int, slots: list[dict[str, Any]] | None, saved: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Publish the new view after its metadata reaches storage. Caller holds the lock."""
+        out, known = reconcile_presets(slots, saved)
+        if known != self._preset_saved.get(channel, []):
+            channels = {**self._preset_saved, channel: known}
+            await self._preset_store.async_save({"channels": {str(k): v for k, v in channels.items()}})
+            self._preset_saved = channels
         self.ptz_presets[channel] = out
         for cb in list(self.preset_listeners):
             cb(channel)
         return out
+
+    async def async_refresh_presets(self, channel: int) -> list[dict[str, Any]]:
+        async with self._preset_lock:
+            saved = self._preset_saved.get(channel, [])
+            try:
+                slots = await self._async_read_preset_slots(channel)
+            except Exception:
+                if not saved:
+                    raise
+                _LOGGER.debug("PTZ presets CH%s unavailable", channel, exc_info=True)
+                slots = None
+            return await self._async_update_presets(channel, slots, saved)
 
     def note_ptz(self, channel: int) -> None:
         """Someone moved the camera: restart the idle-return countdown (ptz_rules)."""
@@ -682,21 +720,73 @@ class RaySharpNVRCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         async_dispatcher_send(self.hass, f"{DOMAIN}_ptz_activity", self, int(channel))
 
-    async def async_preset(self, channel: int, op: str, no: int, name: str = "", quiet: bool = False) -> None:
+    async def async_preset(
+        self, channel: int, op: str, no: int, name: str = "", quiet: bool = False, *, speed: int = 5
+    ) -> None:
         """call / save / rename / clear one preset of a PTZ camera."""
         from .const import API_PTZ_CONTROL  # noqa: PLC0415
 
-        if op == "call" and not quiet:
-            self.note_ptz(channel)
+        if op == "forget":
+            async with self._preset_lock:
+                current = self.ptz_presets.get(channel, [])
+                if not any(p["no"] == no and p.get("stale") for p in current):
+                    raise ValueError(f"Точка №{no} уже изменилась. Откройте список заново")
+                saved = [p for p in self._preset_saved.get(channel, []) if p["no"] != no]
+                # Keep the status of other slots, including unconfirmed ones.
+                live = [{"no": p["no"], "name": p["name"], "add": p["set"]}
+                        for p in current if not p.get("stale")]
+                await self._async_update_presets(channel, live, saved)
+            return
         cmd = {"call": "Ptz_Cmd_CallPreset", "save": "Ptz_Cmd_AddPreset",
                "rename": "Ptz_PresetPoint_ChangeName", "clear": "Ptz_Cmd_ClearPreset"}[op]
-        payload: dict[str, Any] = {"channel": f"CH{channel}", "cmd": cmd, "speed": 5,
-                                   "preset_point_no": int(no)}
-        if op in ("save", "rename"):
-            payload["preset_point_name"] = name or f"Точка {no}"
-        await self.client.async_api_call(API_PTZ_CONTROL, payload)
-        if op != "call":
-            await self.async_refresh_presets(channel)
+        payload = {"channel": f"CH{channel}", "cmd": cmd, "speed": speed, "preset_point_no": no}
+        if op == "call":
+            await self.client.async_api_call(API_PTZ_CONTROL, payload)
+            if not quiet:
+                self.note_ptz(channel)
+            return
+        async with self._preset_lock:
+            saved = self._preset_saved.get(channel, [])
+            if op == "clear":
+                # A stale entry can already be free on the camera. Only an explicit
+                # free slot confirms this; a missing slot or failed read does not.
+                slots = await self._async_read_preset_slots(channel)
+                if any(p["no"] == no and not p["add"] for p in slots):
+                    await self._async_update_presets(channel, slots, [p for p in saved if p["no"] != no])
+                    return
+            if op in ("save", "rename"):
+                name = name or next((p["name"] for p in saved if p["no"] == no and p["name"]), f"Точка {no}")
+                payload["preset_point_name"] = name
+            if op == "save":
+                payload["preset_point_time"] = 3
+
+            await self.client.async_api_call(API_PTZ_CONTROL, payload)
+            for delay in (0, 0.3, 0.8):
+                if delay:
+                    await asyncio.sleep(delay)
+                try:
+                    slots = await self._async_read_preset_slots(channel)
+                except RaySharpNVRApiError:
+                    raise
+                except (TimeoutError, RaySharpNVRConnectionError, ValueError):
+                    if delay == 0.8:
+                        raise
+                    continue
+                point = next((p for p in slots if p["no"] == no), None)
+                if point is None or point["add"] != (op != "clear"):
+                    continue
+                actual_name = str(point.get("name") or "").strip()
+                if op == "rename" and actual_name != name:
+                    continue
+                if op == "save" and actual_name and actual_name != name:
+                    continue
+                others = [p for p in saved if p["no"] != no]
+                if op != "clear":
+                    others.append({"no": no, "name": name, "set": True})
+                await self._async_update_presets(channel, slots, others)
+                return
+            await self._async_update_presets(channel, slots, saved)
+            raise RaySharpNVRConnectionError(f"Регистратор не подтвердил изменение точки №{no} на CH{channel}")
 
     # Commands from the camera's own PTZ menu the panel may send (PTZ/Range "cmd").
     PTZ_EXTRA = {

@@ -669,6 +669,7 @@ class RaySharpNvrPanel extends HTMLElement {
       try { list = (await this._hass.callWS({ type: "raysharp_nvr/ptz_presets", camera: ch.camera })).presets; }
       catch (e) { box.innerHTML = `<div class="warnbar">⚠ Точки камеры не прочитаны: ${esc(e.message || e)}</div>`; return; }
     }
+    if (this.shadowRoot.getElementById("presets") !== box) return;
     this._presets = { cam: ch.camera, list, edit: this._presets && this._presets.cam === ch.camera ? this._presets.edit : false,
       set: this._presets && this._presets.cam === ch.camera ? this._presets.set : null };
     this._renderPresets(ch);
@@ -693,7 +694,7 @@ class RaySharpNvrPanel extends HTMLElement {
     const R = this._rules, P = this._presets;
     if (!box || !R || !P) return;
     const st = this._hass.states;
-    const set = P.list.filter((p) => p.set);
+    const set = P.list.filter((p) => p.set && !p.stale);
     const pname = (no) => { const p = P.list.find((x) => x.no === no); return p ? (p.name || `Точка ${no}`) : `Точка ${no}`; };
     const fname = (id) => (st[id] && st[id].attributes.friendly_name) || id;
     const TO = {
@@ -761,7 +762,7 @@ class RaySharpNvrPanel extends HTMLElement {
       if (op === "new") { R.form = { trigger: "", to: "", preset: (set.find((p) => /шлаг/i.test(p.name)) || set[0] || {}).no, track: false }; this._renderRules(ch); return; }
       if (op === "edit") { R.form = { ...r }; this._renderRules(ch); return; }
       if (op === "cancel") { R.form = null; this._renderRules(ch); return; }
-      if (op === "del" && b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = "Удалить?"; return; }
+      if (op === "del" && b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = op === "forget" ? "Убрать из HA?" : "Удалить из камеры?"; return; }
       b.disabled = true;
       if (op === "save") {
         const f = R.form; R.form = null;
@@ -803,21 +804,28 @@ class RaySharpNvrPanel extends HTMLElement {
     if (!box || !P) return;
     const set = P.list.filter((p) => p.set);
     const free = P.list.find((p) => !p.set);
-    const chips = set.map((p) => P.edit
-      ? `<span class="pchip edit"><input data-pname="${p.no}" value="${esc(p.name)}" maxlength="32" placeholder="Точка ${p.no}">
-           <button class="act" data-pop="rename" data-no="${p.no}" title="Сохранить имя">✓</button>
-           <button class="act" data-pop="save" data-no="${p.no}" title="Записать сюда текущее положение">⟳</button>
-           <button class="act danger" data-pop="clear" data-no="${p.no}" title="Удалить точку">✕</button></span>`
-      : `<button class="act pchip" data-pop="call" data-no="${p.no}">🎯 ${esc(p.name || `Точка ${p.no}`)}</button>`).join("");
+    const chips = set.map((p) => {
+      const label = esc(p.name || `Точка ${p.no}`);
+      if (P.edit) {
+        return `<span class="pchip edit">${p.stale ? "⚠ " : ""}<input data-pname="${p.no}" value="${esc(p.name)}" maxlength="31" placeholder="Точка ${p.no}">
+          ${p.stale ? "" : `<button class="act" data-pop="rename" data-no="${p.no}" title="Сохранить имя">✓</button>`}
+          <button class="act" data-pop="save" data-no="${p.no}" title="Записать сюда текущее положение">⟳</button>
+          <button class="act danger" data-pop="clear" data-no="${p.no}" title="Удалить точку">✕</button>
+          ${p.stale ? `<button class="act" data-pop="forget" data-no="${p.no}">Убрать из списка HA</button>` : ""}</span>`;
+      }
+      return p.stale
+        ? `<button class="act pchip" disabled title="Камера не подтверждает эту точку">⚠ ${label}</button>`
+        : `<button class="act pchip" data-pop="call" data-no="${p.no}">🎯 ${label}</button>`;
+    }).join("");
     const admin = this._admin ? (P.edit
-      ? `${free ? `<span class="pchip edit new"><input data-pname="new" maxlength="32" placeholder="Новая точка, напр. «На ворота»">
+      ? `${free ? `<span class="pchip edit new"><input data-pname="new" maxlength="31" placeholder="Новая точка, напр. «На ворота»">
            <button class="act primary" data-pop="save" data-no="${free.no}">＋ Запомнить текущее положение как №${free.no}</button></span>` : ""}
          <button class="act" data-pop="done">Готово</button>`
       : `<button class="act" data-pop="edit">✎ Точки…</button>`) : "";
     // The camera's own extras: zoom, human tracking, idle return to the home preset.
     const S = P.set || { commands: [] };
     const can = (k) => (S.commands || []).includes(k);
-    const homeP = S.watch_mode === "Mode_Watch_Point" ? set.find((p) => p.no === S.watch_num) : null;
+    const homeP = S.watch_mode === "Mode_Watch_Point" ? set.find((p) => !p.stale && p.no === S.watch_num) : null;
     const extras = `<div class="pextra">
       ${can("zoom_in") ? `<button class="act hold" data-hold="zoom_out" title="Отдалить">🔍−</button><button class="act hold" data-hold="zoom_in" title="Приблизить">🔍＋</button>` : ""}
       ${can("track_human") ? `<button class="act" data-px="track_human" title="Камера ведёт человека в кадре">👣 Следить за человеком</button>` : ""}
@@ -830,13 +838,14 @@ class RaySharpNvrPanel extends HTMLElement {
         : "Возврат выключен: камера остаётся там, куда её повернули.")
       : S.commands && S.commands.length ? "Возврат на исходную точку не настроен." : ""}</div>
     ${this._admin && P.edit && set.length && S.watch_modes && S.watch_modes.includes("Mode_Watch_Point") ? `<div class="phome">
-      Исходная точка <select data-home>${['<option value="">— не возвращаться —</option>', ...set.map((p) =>
+      Исходная точка <select data-home>${['<option value="">— не возвращаться —</option>', ...set.filter((p) => !p.stale).map((p) =>
         `<option value="${p.no}" ${homeP && homeP.no === p.no ? "selected" : ""}>${esc(p.name || `Точка ${p.no}`)}</option>`)].join("")}</select>
       через <input data-homesec type="number" min="${S.watch_time_min || 15}" max="${S.watch_time_max || 240}" value="${S.watch_time || 60}"> с
       <button class="act primary" data-pop="home">Сохранить</button></div>` : ""}`;
     if (!this._rules || this._rules.cam !== ch.camera) this._loadRules(ch); else setTimeout(() => this._renderRules(ch), 0);
     box.classList.toggle("editing", !!P.edit);
     box.innerHTML = `<div class="plist">${chips || (P.edit ? "" : '<span class="sub">Точек ещё нет — поверните камеру и нажмите «✎ Точки…»</span>')}</div>
+      ${set.some((p) => p.stale) ? '<div class="warnbar">⚠ Камера не подтвердила отмеченные точки. <button class="act" data-pop="refresh">Обновить список</button></div>' : ''}
       <div class="pfoot">${admin}</div>${extras}
       <div class="sub pnote"></div>`;
     const note = box.querySelector(".pnote");
@@ -855,6 +864,7 @@ class RaySharpNvrPanel extends HTMLElement {
     box.querySelectorAll("[data-pop]").forEach((b) => { b.onclick = async (ev) => {
       ev.stopPropagation();
       const op = b.dataset.pop, no = Number(b.dataset.no);
+      if (op === "refresh") { b.disabled = true; await this._loadPresets(ch); return; }
       if (op === "edit" || op === "done") { P.edit = op === "edit"; this._renderPresets(ch); return; }
       if (op === "home") {
         const sel = box.querySelector("[data-home]"), sec = box.querySelector("[data-homesec]");
@@ -866,13 +876,14 @@ class RaySharpNvrPanel extends HTMLElement {
         } catch (e) { note.textContent = `⚠ ${e.message || e}`; b.disabled = false; }
         return;
       }
-      if (op === "clear" && b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = "Удалить?"; return; }
+      if ((op === "clear" || op === "forget") && b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = op === "forget" ? "Убрать из HA?" : "Удалить из камеры?"; return; }
       const inp = box.querySelector(`[data-pname="${op === "save" && !P.list.find((p) => p.no === no && p.set) ? "new" : no}"]`);
       const name = inp ? inp.value.trim() : "";
       b.disabled = true;
       note.textContent = op === "call" ? "Поворачиваю…" : "Сохраняю в камере…";
       try {
         const r = await this._hass.callWS({ type: "raysharp_nvr/ptz_preset", camera: ch.camera, no, op, name });
+        if (this._presets !== P) return;
         if (op !== "call") { P.list = r.presets; this._renderPresets(ch); return; }
         note.textContent = "";
       } catch (e) { note.textContent = `⚠ ${e.message || e}`; }
